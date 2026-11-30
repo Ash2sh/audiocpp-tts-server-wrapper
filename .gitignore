@@ -1,0 +1,44 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.env
+
+# Server runtime & logs
+temp/
+*.log
+*.log.old
+
+# Local audio files & normalizer state
+voice/*
+noise/*
+
+# Local binaries / models
+*.exe
+*.dll
+*.so
+*.bin
+*.gguf
+*.safetensors
+*.pt
+*.onnx
+
+# Ren'Py compiled files
+*.rpyc
+*.rpymc
+
+# Node (userscript build)
+node_modules/
+
+# OS & IDE
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+
+server_config.json
