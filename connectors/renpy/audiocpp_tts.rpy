@@ -68,6 +68,9 @@ init 900 python:
             self._prefetch_conn = None
             self._prefetch_key = None
             self._inflight = {}  # cache_key -> threading.Event
+            self._prefetch_lock = threading.Lock()
+            self._pending_play = None  # (expected_gen, wav_bytes)
+            self.last_error = ""
             self._cache = collections.OrderedDict()  # key -> bytes
             self._cache_bytes = 0
             self._cache_max_bytes = 64 * 1024 * 1024  # 64 MB RAM cache
@@ -564,28 +567,29 @@ init 900 python:
                 return
 
             def _prefetch_worker():
-                for speak_text, voice in upcoming_items:
-                    with self._lock:
-                        if expected_gen != self._gen:
-                            return
-                        cache_key = self._cache_key(speak_text, voice)
-                        if cache_key in self._cache or cache_key in self._inflight:
-                            continue
-                        ev = threading.Event()
-                        self._inflight[cache_key] = ev
-
-                    try:
-                        status, wav_bytes, _ = self._http_post_speak(
-                            speak_text, voice, is_prefetch=True, cache_key=cache_key
-                        )
-                        if status == 200 and wav_bytes:
-                            self._cache_put(cache_key, wav_bytes)
-                    except Exception:
-                        pass
-                    finally:
+                with self._prefetch_lock:
+                    for speak_text, voice in upcoming_items:
                         with self._lock:
-                            self._inflight.pop(cache_key, None)
-                        ev.set()
+                            if expected_gen != self._gen:
+                                return
+                            cache_key = self._cache_key(speak_text, voice)
+                            if cache_key in self._cache or cache_key in self._inflight:
+                                continue
+                            ev = threading.Event()
+                            self._inflight[cache_key] = ev
+
+                        try:
+                            status, wav_bytes, _ = self._http_post_speak(
+                                speak_text, voice, is_prefetch=True, cache_key=cache_key
+                            )
+                            if status == 200 and wav_bytes:
+                                self._cache_put(cache_key, wav_bytes)
+                        except Exception:
+                            pass
+                        finally:
+                            with self._lock:
+                                self._inflight.pop(cache_key, None)
+                            ev.set()
 
             t = threading.Thread(target=_prefetch_worker, name="audiocpp_tts_prefetch")
             t.daemon = True
@@ -596,7 +600,7 @@ init 900 python:
         # ------------------------------------------------------------------
         def is_busy(self):
             with self._lock:
-                fetching = (self._fetching_gen == self._gen)
+                fetching = (self._fetching_gen == self._gen) or (self._pending_play is not None)
             if fetching:
                 return True
             try:
@@ -604,26 +608,66 @@ init 900 python:
             except Exception:
                 return False
 
-        def stop(self, fadeout=0.04):
+        def stop(self, fadeout=0.0):
             with self._lock:
                 self._gen += 1
                 self._fetching_gen = -1
+                self._pending_play = None
             self._abort_active_conn()
             try:
                 renpy.music.stop(channel="audiocpp_tts", fadeout=fadeout)
             except Exception:
                 pass
 
+        def poll_playback(self):
+            """Must run on the Ren'Py main thread (called directly or via overlay timer)."""
+            with self._lock:
+                item = self._pending_play
+                self._pending_play = None
+                cur_gen = self._gen
+            if item is None:
+                return False
+            expected_gen, wav_bytes = item
+            if expected_gen != cur_gen:
+                return False
+            try:
+                unique_name = "audiocpp_tts_{}.wav".format(expected_gen)
+                audio_obj = AudioData(wav_bytes, unique_name)
+                renpy.music.play(
+                    audio_obj,
+                    channel="audiocpp_tts",
+                    loop=False,
+                    fadeout=0.0,
+                    synchro_start=False,
+                )
+                self.last_error = ""
+                return True
+            except Exception as exc:
+                self.last_error = "Play err: {}".format(exc)
+                return False
+
         def _play_wav_bytes(self, wav_bytes, expected_gen):
             with self._lock:
                 if expected_gen != self._gen:
                     return False
+                self._pending_play = (expected_gen, wav_bytes)
+
+            is_main = False
             try:
-                audio_obj = AudioData(wav_bytes, "audiocpp_tts.wav")
-                renpy.music.play(audio_obj, channel="audiocpp_tts", loop=False)
-                return True
+                is_main = (threading.current_thread().name == "MainThread")
             except Exception:
-                return False
+                pass
+
+            if is_main:
+                return self.poll_playback()
+
+            # Trigger immediate main-thread playback on Ren'Py 8+; overlay timer handles Ren'Py 7/8 fallback
+            try:
+                if hasattr(renpy, "invoke_in_main_thread"):
+                    renpy.invoke_in_main_thread(self.poll_playback)
+            except Exception:
+                pass
+            return True
 
         def speak(self, who_raw, what_raw, allow_prefetch=True, force_regen=False, record_last=True):
             if not persistent.audiocpp_tts_enabled and not force_regen:
@@ -655,12 +699,8 @@ init 900 python:
                 self._gen += 1
                 my_gen = self._gen
                 self._fetching_gen = my_gen
+                self._pending_play = None
             self._abort_active_conn()
-
-            try:
-                renpy.music.stop(channel="audiocpp_tts", fadeout=0.04)
-            except Exception:
-                pass
 
             prefetch_n = int(persistent.audiocpp_tts_prefetch or 0) if allow_prefetch else 0
             upcoming = self._collect_upcoming_lines(prefetch_n) if prefetch_n > 0 else []
@@ -686,6 +726,11 @@ init 900 python:
                 if upcoming:
                     self._schedule_prefetch(my_gen, upcoming)
                 return
+
+            try:
+                renpy.music.stop(channel="audiocpp_tts", fadeout=0.0)
+            except Exception:
+                pass
 
             def _fetch_and_play():
                 try:
@@ -724,8 +769,13 @@ init 900 python:
                         played = self._play_wav_bytes(wav_bytes, my_gen)
                         if played and upcoming:
                             self._schedule_prefetch(my_gen, upcoming)
-                except Exception:
-                    pass
+                    else:
+                        self.last_error = "HTTP {}".format(status)
+                except Exception as exc:
+                    with self._lock:
+                        still_current = (my_gen == self._gen)
+                    if still_current:
+                        self.last_error = "Net err: {}".format(type(exc).__name__)
                 finally:
                     with self._lock:
                         if self._fetching_gen == my_gen:
@@ -831,6 +881,8 @@ init 900 python:
 screen audiocpp_tts_overlay():
     zorder 9000
 
+    timer 0.04 repeat True action Function(audiocpp_tts.poll_playback)
+
     key "K_F8" action Function(audiocpp_tts.toggle_settings_screen)
     key "shift_K_t" action Function(audiocpp_tts.toggle_enabled)
     key "K_F9" action Function(audiocpp_tts.stop)
@@ -917,6 +969,8 @@ screen audiocpp_tts_settings():
                 text ("Server: " + audiocpp_tts.server_status) size _sz_text color ("#4cc38a" if audiocpp_tts.server_online else "#f5a524")
                 text ("Voices: " + str(len(audiocpp_tts.voices))) size _sz_text color "#949dad"
                 text ("RAM Cache: " + audiocpp_tts.cache_info_text()) size _sz_text color "#949dad"
+            if audiocpp_tts.last_error:
+                text ("Last error: " + audiocpp_tts.last_error) size _sz_small color "#ff9b9e"
 
             viewport:
                 xfill True
